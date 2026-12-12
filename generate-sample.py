@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
@@ -34,6 +34,22 @@ def positive_int(value: str) -> int:
 def find_pr_files(data_dir: Path) -> list[Path]:
     """Return PR JSON files in data/<owner>/<repo>/<number>/<number>.json order."""
     return sorted(path for path in data_dir.glob("*/*/*/*.json") if path.stem == path.parent.name)
+
+
+def load_excluded_urls(sample_files: list[Path]) -> set[str]:
+    """Collect PR URLs listed in column A of the Summary sheet of prior samples."""
+    urls: set[str] = set()
+    for sample_file in sample_files:
+        workbook = load_workbook(sample_file, read_only=True)
+        try:
+            sheet = workbook["Summary"]
+        except KeyError as exc:
+            raise RuntimeError(f"{sample_file} has no Summary sheet") from exc
+        for (value,) in sheet.iter_rows(min_row=2, min_col=1, max_col=1, values_only=True):
+            if value:
+                urls.add(value)
+        workbook.close()
+    return urls
 
 
 def default_sample_size(population_size: int) -> int:
@@ -117,7 +133,7 @@ def make_link(cell, url=None):
 
 
 def create_workbook(
-    sampled_prs: list[Path], assignments: list[tuple[int, int]], raters: int, data_dir: Path
+    sampled_prs: list[Path], assignments: list[tuple[int, int]], raters: int, data_dir: Path, output_file: Path
 ) -> None:
     workbook = Workbook()
     summary = workbook.active
@@ -362,7 +378,7 @@ def create_workbook(
     workbook.calculation.fullCalcOnLoad = True
     workbook.calculation.forceFullCalc = True
     workbook.calculation.calcMode = "auto"
-    workbook.save(OUTPUT_FILE)
+    workbook.save(output_file)
 
 
 def main() -> int:
@@ -379,6 +395,15 @@ def main() -> int:
     parser.add_argument("--raters", "--num-raters", type=positive_int, default=6, help="number of human raters (default: 6)")
     parser.add_argument("--seed", default=DEFAULT_SEED, help=f"random seed (default: {DEFAULT_SEED})")
     parser.add_argument("--data-dir", type=Path, default=DATA_ROOT, help=f"PR data root (default: {DATA_ROOT})")
+    parser.add_argument(
+        "--exclude",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="XLSX",
+        help="prior sample workbook(s) whose PRs must not be sampled again (repeatable)",
+    )
+    parser.add_argument("--output", type=Path, default=OUTPUT_FILE, help=f"output workbook (default: {OUTPUT_FILE})")
     args = parser.parse_args()
 
     if args.raters < 2:
@@ -389,6 +414,16 @@ def main() -> int:
     prs = find_pr_files(args.data_dir)
     if not prs:
         parser.error(f"no PR JSON files found under {args.data_dir}")
+    for exclude_file in args.exclude:
+        if not exclude_file.is_file():
+            parser.error(f"exclude file does not exist: {exclude_file}")
+    if args.exclude:
+        excluded_urls = load_excluded_urls(args.exclude)
+        before = len(prs)
+        prs = [pr for pr in prs if pr_url(pr, args.data_dir) not in excluded_urls]
+        print(f"Excluded {before - len(prs)} PRs already present in prior sample(s).")
+        if not prs:
+            parser.error("no PRs remain after excluding prior samples")
     sample_size = args.sample_size or default_sample_size(len(prs))
     if sample_size > len(prs):
         parser.error(
@@ -398,8 +433,8 @@ def main() -> int:
     rng = random.Random(args.seed)
     sampled_prs = systematic_sample(prs, sample_size, rng)
     assignments = balanced_pair_schedule(sample_size, args.raters, rng)
-    create_workbook(sampled_prs, assignments, args.raters, args.data_dir)
-    print(f"Created {OUTPUT_FILE} with {sample_size} PRs and {args.raters} raters.")
+    create_workbook(sampled_prs, assignments, args.raters, args.data_dir, args.output)
+    print(f"Created {args.output} with {sample_size} PRs and {args.raters} raters.")
     return 0
 
 
