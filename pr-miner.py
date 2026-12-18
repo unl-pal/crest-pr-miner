@@ -511,10 +511,24 @@ def _find_oldest_pr(args) -> str:
 # ---------------------------------------------------------------------------
 # Download functions
 # ---------------------------------------------------------------------------
+def _atomic_write_bytes(path: Path, data: bytes):
+    """Write bytes through a temporary file and atomically move them into place."""
+    temporary_path = path.with_name(f"{path.name}.tmp")
+    temporary_path.write_bytes(data)
+    temporary_path.replace(path)
+
+
+def _atomic_write_text(path: Path, data: str):
+    """Write text through a temporary file and atomically move it into place."""
+    temporary_path = path.with_name(f"{path.name}.tmp")
+    temporary_path.write_text(data, encoding="utf-8")
+    temporary_path.replace(path)
+
+
 def skip_pr(pr, pr_dir: Path):
     pr_dir.mkdir(parents=True, exist_ok=True)
     json_path = pr_dir / f"{pr.number}.json"
-    json_path.write_text(json.dumps(pr.raw_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(json_path, json.dumps(pr.raw_data, indent=2, ensure_ascii=False))
 
 
 def download_diff(pool: TokenPool, diff_url, diff_path: Path):
@@ -531,7 +545,7 @@ def download_diff(pool: TokenPool, diff_url, diff_path: Path):
             if token:
                 req.add_header("Authorization", f"token {token}")
             with urllib.request.urlopen(req, timeout=30) as resp:
-                diff_path.write_bytes(resp.read())
+                _atomic_write_bytes(diff_path, resp.read())
             logger.info("Saved diff %s", diff_path)
             pool.update_rate_limit(client)
             return
@@ -552,7 +566,7 @@ def download_pr(pool: TokenPool, repo_full_name: str, pr, pr_dir: Path, diffs):
     diff_path = pr_dir / f"{pr_id}.diff"
 
     if not json_path.exists():
-        json_path.write_text(json.dumps(pr.raw_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(json_path, json.dumps(pr.raw_data, indent=2, ensure_ascii=False))
         logger.info("Saved %s", json_path)
     else:
         logger.info("Skipped existing %s", json_path)
@@ -571,7 +585,7 @@ def download_reviews(pool: TokenPool, pr, reviews_dir: Path):
         if review_path.exists():
             logger.info("Reviews %s already exists, skipping", review_path)
             continue
-        review_path.write_text(json.dumps(review.raw_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(review_path, json.dumps(review.raw_data, indent=2, ensure_ascii=False))
         logger.info("Saved %s", review_path)
 
 
@@ -584,9 +598,9 @@ def download_review_comments(pool: TokenPool, pr, reviews_dir: Path):
     reviews_dir.mkdir(parents=True, exist_ok=True)
     comments = _list_pr_collection(pool, pr, "get_review_comments", key=lambda comment: comment.id)
 
-    comments_path.write_text(
+    _atomic_write_text(
+        comments_path,
         json.dumps([c.raw_data for c in comments], indent=2, ensure_ascii=False),
-        encoding="utf-8",
     )
     logger.info("Saved %s (%d review comments)", comments_path, len(comments))
 
@@ -600,9 +614,9 @@ def download_comments(pool: TokenPool, pr, pr_dir: Path):
     pr_dir.mkdir(parents=True, exist_ok=True)
     comments = _list_pr_collection(pool, pr, "get_issue_comments", key=lambda comment: comment.id)
 
-    comments_path.write_text(
+    _atomic_write_text(
+        comments_path,
         json.dumps([c.raw_data for c in comments], indent=2, ensure_ascii=False),
-        encoding="utf-8",
     )
     logger.info("Saved %s (%d comments)", comments_path, len(comments))
 
@@ -663,9 +677,7 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
             break
         page += 1
 
-    temporary_path = timeline_path.with_name(f"{timeline_path.name}.tmp")
-    temporary_path.write_text(json.dumps(events, indent=2, ensure_ascii=False), encoding="utf-8")
-    temporary_path.replace(timeline_path)
+    _atomic_write_text(timeline_path, json.dumps(events, indent=2, ensure_ascii=False))
     logger.info("Saved %s (%d events)", timeline_path, len(events))
 
 
@@ -695,9 +707,9 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
         diff_path = commits_dir / f"{sha}.diff"
 
         if not json_path.exists():
-            json_path.write_text(
+            _atomic_write_text(
+                json_path,
                 json.dumps(commit.raw_data, indent=2, ensure_ascii=False),
-                encoding="utf-8",
             )
             logger.info("Saved %s", json_path)
         else:
@@ -714,7 +726,7 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
                     if token:
                         req.add_header("Authorization", f"token {token}")
                     with urllib.request.urlopen(req, timeout=30) as resp:
-                        diff_path.write_bytes(resp.read())
+                        _atomic_write_bytes(diff_path, resp.read())
                     logger.info("Saved %s", diff_path)
                     downloaded = True
                     break
