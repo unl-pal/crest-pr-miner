@@ -375,6 +375,11 @@ def _participants(pr) -> list:
 
 def _pr_matches(pr, args) -> bool:
     """Return True if pr passes all configured filters."""
+    if not args.allow_dependabot:
+        author = getattr(pr.user, "login", "") if pr.user else ""
+        if author in {"dependabot[bot]", "dependabot-preview[bot]"}:
+            return False
+
     # Keyword filter
     #text = " ".join(filter(None, [pr.title, pr.body or ""]))
     #if not any(kw.lower() in text.lower() for kw in args.keywords):
