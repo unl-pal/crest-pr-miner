@@ -18,11 +18,13 @@ Data is stored under data/<owner>/<repo>/<pr_id>/:
     reviews/
         comments.json     Review comments as a JSON array (only with --reviews)
         <review_id>.json  Review objects (only with --reviews)
+        _manifest         Expected review IDs (JSON content, only with --reviews)
     comments.json         PR review comments as a JSON array (only with --comments)
     timeline.json         PR issue timeline as a JSON array (only with --timeline)
     commits/
         <sha>.json        Commit metadata (only with --commits)
         <sha>.diff        Commit diff (only with --commits)
+        _manifest         Expected commit SHAs (JSON content, only with --commits)
 """
 
 import argparse
@@ -40,6 +42,7 @@ from github import Auth, Github, RateLimitExceededException, GithubException
 from github.PullRequest import PullRequest
 from pathlib import Path
 from requests.exceptions import RequestException
+from types import SimpleNamespace
 from tqdm import tqdm
 
 
@@ -431,6 +434,26 @@ def _pr_for_client(client: Github, pr):
     )
 
 
+def _cached_pr_handle(pr_data: dict, repo_full_name: str, pr_number: int):
+    """Build the small PR-shaped object needed for collection and diff-url helpers."""
+    base_repo_name = (
+        ((pr_data.get("base") or {}).get("repo") or {}).get("full_name")
+        or repo_full_name
+    )
+    return SimpleNamespace(
+        number=pr_number,
+        base=SimpleNamespace(repo=SimpleNamespace(full_name=base_repo_name)),
+        raw_data=pr_data,
+    )
+
+
+def _load_cached_pr_handle(pr_dir: Path, repo_full_name: str, pr_number: int):
+    """Read cached PR metadata and return its lightweight collection handle."""
+    json_path = pr_dir / f"{pr_number}.json"
+    pr_data = json.loads(json_path.read_text(encoding="utf-8"))
+    return _cached_pr_handle(pr_data, repo_full_name, pr_number)
+
+
 def _list_pr_collection(pool: TokenPool, pr, collection_name: str, key) -> list:
     """Materialize a PR collection with retry-aware pagination."""
     def _factory(client):
@@ -525,6 +548,70 @@ def _atomic_write_text(path: Path, data: str):
     temporary_path.replace(path)
 
 
+MANIFEST_FILENAME = "_manifest"
+
+
+def _write_manifest(directory: Path, kind: str, key: str, values: list):
+    """Write a collection manifest without giving it a .json artifact suffix."""
+    payload = {
+        "version": 1,
+        "kind": kind,
+        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        key: list(values),
+    }
+    _atomic_write_text(
+        directory / MANIFEST_FILENAME,
+        json.dumps(payload, indent=2, ensure_ascii=False),
+    )
+
+
+def _read_manifest(directory: Path, kind: str, key: str, value_type: type):
+    """Read a valid collection manifest, or return None if missing/invalid."""
+    path = directory / MANIFEST_FILENAME
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.warning("Ignoring unreadable manifest %s: %s", path, exc)
+        return None
+    values = payload.get(key) if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("version") != 1
+        or payload.get("kind") != kind
+        or not isinstance(values, list)
+        or any(not isinstance(value, value_type) for value in values)
+    ):
+        logger.warning("Ignoring invalid manifest %s", path)
+        return None
+    return values
+
+
+def _write_reviews_manifest(reviews_dir: Path, review_ids: list[int]):
+    _write_manifest(reviews_dir, "reviews", "review_ids", review_ids)
+
+
+def _read_reviews_manifest(reviews_dir: Path):
+    return _read_manifest(reviews_dir, "reviews", "review_ids", int)
+
+
+def _write_commits_manifest(commits_dir: Path, commit_shas: list[str]):
+    _write_manifest(commits_dir, "commits", "commit_shas", commit_shas)
+
+
+def _read_commits_manifest(commits_dir: Path):
+    return _read_manifest(commits_dir, "commits", "commit_shas", str)
+
+
+def _review_files_complete(reviews_dir: Path) -> bool:
+    """Return whether a valid review manifest's files all exist locally."""
+    review_ids = _read_reviews_manifest(reviews_dir)
+    if review_ids is None:
+        return False
+    return all((reviews_dir / f"{review_id}.json").exists() for review_id in review_ids)
+
+
 def skip_pr(pr, pr_dir: Path):
     pr_dir.mkdir(parents=True, exist_ok=True)
     json_path = pr_dir / f"{pr.number}.json"
@@ -587,6 +674,8 @@ def download_reviews(pool: TokenPool, pr, reviews_dir: Path):
             continue
         _atomic_write_text(review_path, json.dumps(review.raw_data, indent=2, ensure_ascii=False))
         logger.info("Saved %s", review_path)
+
+    _write_reviews_manifest(reviews_dir, [review.id for review in reviews])
 
 
 def download_review_comments(pool: TokenPool, pr, reviews_dir: Path):
@@ -747,6 +836,8 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
         else:
             logger.info("Commit diff %s already exists, skipping", diff_path)
 
+    _write_commits_manifest(commits_dir, [commit.sha for commit in commits])
+
 
 # ---------------------------------------------------------------------------
 # Backfill reviews / comments from existing JSON files
@@ -774,17 +865,52 @@ def backfill_reviews(pool: TokenPool, args):
         _iter_pr_dirs(), desc="Backfilling reviews", unit="PR"
     ):
         reviews_dir = pr_dir / "reviews"
-        if reviews_dir.exists():
-            continue
+        comments_path = reviews_dir / "comments.json"
+        review_ids = _read_reviews_manifest(reviews_dir) if reviews_dir.exists() else None
+
+        if review_ids is not None:
+            missing_review_ids = [
+                review_id
+                for review_id in review_ids
+                if not (reviews_dir / f"{review_id}.json").exists()
+            ]
+            if not missing_review_ids:
+                if comments_path.exists():
+                    continue
+                logger.info(
+                    "Backfilling missing review comments for %s PR #%s",
+                    repo_full_name,
+                    pr_number,
+                )
+                try:
+                    pr = _load_cached_pr_handle(pr_dir, repo_full_name, pr_number)
+                    download_review_comments(pool, pr, reviews_dir)
+                except (json.JSONDecodeError, OSError) as exc:
+                    logger.warning("Could not read cached PR %s#%s: %s", repo_full_name, pr_number, exc)
+                except (GithubException, RequestException) as exc:
+                    logger.warning("Could not fetch review comments for %s#%s: %s", repo_full_name, pr_number, exc)
+                continue
+            logger.info(
+                "Review manifest for %s PR #%s lists %d missing review file(s); refreshing reviews",
+                repo_full_name,
+                pr_number,
+                len(missing_review_ids),
+            )
+        elif reviews_dir.exists():
+            logger.info(
+                "Reviews directory %s has no valid manifest; refreshing reviews",
+                reviews_dir,
+            )
+
         logger.info("Backfilling reviews for %s PR #%s", repo_full_name, pr_number)
         try:
-            def _get_pr(client, rfn, pn):
-                return client.get_repo(rfn).get_pull(pn)
-            pr = _call_with_retry(pool, _get_pr, repo_full_name, pr_number)
+            pr = _load_cached_pr_handle(pr_dir, repo_full_name, pr_number)
             download_reviews(pool, pr, reviews_dir)
             download_review_comments(pool, pr, reviews_dir)
-        except GithubException as exc:
-            logger.warning("Could not fetch PR %s#%s: %s", repo_full_name, pr_number, exc)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning("Could not read cached PR %s#%s: %s", repo_full_name, pr_number, exc)
+        except (GithubException, RequestException) as exc:
+            logger.warning("Could not fetch reviews for %s#%s: %s", repo_full_name, pr_number, exc)
 
 
 def backfill_comments(pool: TokenPool, args):
@@ -843,9 +969,24 @@ def backfill_commits(pool: TokenPool, args):
         _iter_pr_dirs(), desc="Backfilling commits", unit="PR"
     ):
         commits_dir = pr_dir / "commits"
-        if commits_dir.exists():
-            commit_json_paths = sorted(commits_dir.glob("*.json"))
-            if commit_json_paths:
+        commit_shas = _read_commits_manifest(commits_dir) if commits_dir.exists() else None
+
+        if commit_shas is not None:
+            missing_json_shas = [
+                sha
+                for sha in commit_shas
+                if not (commits_dir / f"{sha}.json").exists()
+            ]
+            missing_diff_shas = [
+                sha
+                for sha in commit_shas
+                if not (commits_dir / f"{sha}.diff").exists()
+            ]
+
+            if not missing_json_shas:
+                if not missing_diff_shas:
+                    continue
+
                 json_path = pr_dir / f"{pr_number}.json"
                 try:
                     pr_data = json.loads(json_path.read_text(encoding="utf-8"))
@@ -857,11 +998,8 @@ def backfill_commits(pool: TokenPool, args):
                     )
                     continue
 
-                for commit_json_path in commit_json_paths:
-                    sha = commit_json_path.stem
+                for sha in missing_diff_shas:
                     diff_path = commits_dir / f"{sha}.diff"
-                    if diff_path.exists():
-                        continue
                     diff_urls = _commit_diff_urls_from_data(pr_data, sha)
                     if not diff_urls:
                         diff_urls = [f"https://github.com/{repo_full_name}/commit/{sha}.diff"]
@@ -875,18 +1013,25 @@ def backfill_commits(pool: TokenPool, args):
                 continue
 
             logger.info(
-                "Commits directory %s contains no commit metadata; performing full backfill",
+                "Commit manifest for %s PR #%s lists %d missing metadata file(s); refreshing commits",
+                repo_full_name,
+                pr_number,
+                len(missing_json_shas),
+            )
+        elif commits_dir.exists():
+            logger.info(
+                "Commits directory %s has no valid manifest; refreshing commits",
                 commits_dir,
             )
 
         logger.info("Backfilling commits for %s PR #%s", repo_full_name, pr_number)
         try:
-            def _get_pr(client, rfn, pn):
-                return client.get_repo(rfn).get_pull(pn)
-            pr = _call_with_retry(pool, _get_pr, repo_full_name, pr_number)
+            pr = _load_cached_pr_handle(pr_dir, repo_full_name, pr_number)
             download_commits(pool, pr, pr_dir)
-        except GithubException as exc:
-            logger.warning("Could not fetch PR %s#%s: %s", repo_full_name, pr_number, exc)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning("Could not read cached PR %s#%s: %s", repo_full_name, pr_number, exc)
+        except (GithubException, RequestException) as exc:
+            logger.warning("Could not fetch commits for %s#%s: %s", repo_full_name, pr_number, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -991,7 +1136,7 @@ def _scrape_search_page(pool: TokenPool, args, query: str, seen: set) -> tuple[i
 
         if args.reviews:
             reviews_dir = pr_dir / "reviews"
-            if not reviews_dir.exists():
+            if not _review_files_complete(reviews_dir):
                 download_reviews(pool, pr, reviews_dir)
             download_review_comments(pool, pr, reviews_dir)
 
@@ -1245,7 +1390,7 @@ def scrape_repos(pool: TokenPool, repos: list[str], args):
 
             if args.reviews:
                 reviews_dir = pr_dir / "reviews"
-                if not reviews_dir.exists():
+                if not _review_files_complete(reviews_dir):
                     download_reviews(pool, pr, reviews_dir)
                 download_review_comments(pool, pr, reviews_dir)
 
