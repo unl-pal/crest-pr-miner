@@ -155,7 +155,7 @@ class TokenPool:
             ra = entry["reset_at"].get(category)
             remaining = entry["remaining"].get(category)
             if remaining > 0 or (remaining is None and (ra is None or ra <= now)):
-                logger.info("[pool] using token %s/%s with remaining %s, reset %s", token_index, n, remaining, ra)
+                logger.info("[pool] using token %s/%s with remaining %s, reset %s", token_index + 1, n, remaining, ra)
                 self._current = (token_index + 1) % n
                 return entry["client"]
 
