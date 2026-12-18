@@ -154,7 +154,12 @@ class TokenPool:
             entry = self._pool[token_index]
             ra = entry["reset_at"].get(category)
             remaining = entry["remaining"].get(category)
-            if remaining > 0 or (remaining is None and (ra is None or ra <= now)):
+            if remaining is None:
+                available = ra is None or ra <= now
+            else:
+                # A zero count becomes usable once its reset time has passed.
+                available = remaining > 0 or (ra is not None and ra <= now)
+            if available:
                 logger.info("[pool] using token %s/%s with remaining %s, reset %s", token_index + 1, n, remaining, ra)
                 self._current = (token_index + 1) % n
                 return entry["client"]
@@ -215,18 +220,23 @@ class TokenPool:
                 logger.debug("[pool] token %s category %s resets %s remaining %s", token_index, category, ts, remaining)
                 break
 
-    def mark_rate_limited(self, client: Github, category: str = "core"):
-        """Record the reset time for a client that just hit a rate limit."""
+    def mark_rate_limited(
+        self,
+        client: Github,
+        category: str = "core",
+        retry_after: int | None = None,
+    ):
+        """Record when a rate-limited client may be used again."""
         for entry in self._pool:
             if entry["client"] is client:
-                ts = self._fetch_reset(client, category)
-                if ts is None:
-                    ts = datetime.now(tz=timezone.utc) + timedelta(hours=1)
+                if retry_after is not None:
+                    ts = datetime.now(tz=timezone.utc) + timedelta(seconds=retry_after + 1)
+                else:
+                    ts = self._fetch_reset(client, category)
+                    if ts is None:
+                        ts = datetime.now(tz=timezone.utc) + timedelta(hours=1)
                 entry["reset_at"][category] = ts
-                remaining = self._fetch_remaining(client, category)
-                if remaining is None:
-                    remaining = 0
-                entry["remaining"][category] = remaining
+                entry["remaining"][category] = 0
                 logger.info("[pool] Token rate-limited (%s); reset at %s", category, ts)
                 break
 
@@ -250,6 +260,32 @@ def _call_with_retry(pool: TokenPool, fn, *args, category: str = "core", **kwarg
             return result
         except RateLimitExceededException:
             pool.mark_rate_limited(client, category)
+
+
+def _http_rate_limit_details(exc: urllib.error.HTTPError) -> tuple[bool, int | None]:
+    """Return (is_rate_limit, retry_after_seconds) for an HTTP error."""
+    if exc.code not in (403, 429):
+        return False, None
+
+    headers = exc.headers or {}
+    retry_after = None
+    retry_after_raw = headers.get("retry-after")
+    if retry_after_raw is not None:
+        try:
+            retry_after = max(0, int(retry_after_raw))
+        except ValueError:
+            retry_after = None
+
+    if exc.code == 429 or headers.get("x-ratelimit-remaining") == "0":
+        return True, retry_after
+    if retry_after is not None:
+        return True, retry_after
+
+    try:
+        body = exc.read().decode("utf-8", errors="replace").lower()
+    except Exception:
+        body = ""
+    return "rate limit" in body, retry_after
 
 
 def _participants(pr) -> list:
@@ -438,24 +474,29 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(data, list):
+                    logger.warning(
+                        "Timeline request for %s#%s (page %d) returned non-array JSON; not caching it",
+                        repo_full_name, pr_number, page,
+                    )
+                    return
                 break
             except urllib.error.HTTPError as exc:
-                if exc.code == 403:
-                    pool.mark_rate_limited(client)
-                else:
-                    logger.warning(
-                        "Timeline request failed for %s#%s (page %d): %s",
-                        repo_full_name, pr_number, page, exc,
-                    )
-                    data = []
-                    break
-            except Exception as exc:
+                rate_limited, retry_after = _http_rate_limit_details(exc)
+                if rate_limited:
+                    pool.mark_rate_limited(client, retry_after=retry_after)
+                    continue
                 logger.warning(
-                    "Timeline request failed for %s#%s (page %d): %s",
+                    "Timeline request failed for %s#%s (page %d): %s; not caching a partial timeline",
                     repo_full_name, pr_number, page, exc,
                 )
-                data = []
-                break
+                return
+            except Exception as exc:
+                logger.warning(
+                    "Timeline request failed for %s#%s (page %d): %s; not caching a partial timeline",
+                    repo_full_name, pr_number, page, exc,
+                )
+                return
 
         if not data:
             break
@@ -464,7 +505,9 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
             break
         page += 1
 
-    timeline_path.write_text(json.dumps(events, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary_path = timeline_path.with_name(f"{timeline_path.name}.tmp")
+    temporary_path.write_text(json.dumps(events, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary_path.replace(timeline_path)
     logger.info("Saved %s (%d events)", timeline_path, len(events))
 
 
