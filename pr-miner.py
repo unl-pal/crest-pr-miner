@@ -38,17 +38,61 @@ from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from github import Auth, Github, RateLimitExceededException, GithubException
 from pathlib import Path
+from tqdm import tqdm
 
 
 load_dotenv()
 
+class CustomFormatter(logging.Formatter):
+    # ANSI escape sequences for terminal text formatting
+    grey = "\x1b[38;20m"
+    yellow = "\x1b[33;20m"
+    red = "\x1b[31;20m"
+    bold_red = "\x1b[31;1m"
+    reset = "\x1b[0m"
+
+    # Map levels directly to their specific color codes
+    COLORS = {
+        logging.DEBUG: grey,
+        logging.INFO: grey,
+        logging.WARNING: yellow,
+        logging.ERROR: red,
+        logging.CRITICAL: bold_red,
+    }
+
+    def __init__(self, fmt="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S"):
+        super().__init__(fmt=fmt, datefmt=datefmt)
+
+    def format(self, record):
+        color = self.COLORS.get(record.levelno, self.reset)
+        original_levelname = record.levelname
+        record.levelname = f"{color}{original_levelname}{self.reset}"
+        result = super().format(record)
+        record.levelname = original_levelname
+        return result
+
+class TqdmLogHandler(logging.Handler):
+    """Emit log records through tqdm.write so progress bars are redrawn."""
+
+    def emit(self, record):
+        try:
+            tqdm.write(self.format(record), file=sys.stderr)
+        except Exception:
+            self.handleError(record)
+
+
+# Create a stream handler for console output
+def make_log_handler(logger):
+    console_handler = TqdmLogHandler()
+    console_handler.setFormatter(CustomFormatter())
+    logger.propagate = False
+    logger.addHandler(console_handler)
+
 log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
-logging.basicConfig(
-    level=log_level,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%S",
-)
+logging.basicConfig(level=log_level)
 logger = logging.getLogger(__name__)
+make_log_handler(logger)
+
 
 # ---------------------------------------------------------------------------
 # Defaults
@@ -257,7 +301,9 @@ def _pr_matches(pr, args) -> bool:
 def _find_oldest_pr(args) -> str:
     langs = [x.lower() for x in args.languages]
     oldest = DEFAULT_OPENED_BEFORE.isoformat()
-    for pr_dir, repo_full_name, pr_number in _iter_pr_dirs():
+    for pr_dir, repo_full_name, pr_number in tqdm(
+        _iter_pr_dirs(), desc="Scanning existing PRs", unit="PR"
+    ):
         with open(pr_dir / (str(pr_number) + ".json"), "r") as f:
             data = json.load(f)
         try:
@@ -464,7 +510,9 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
 # ---------------------------------------------------------------------------
 def backfill_diffs(pool: TokenPool, args):
     """Walk existing PR JSON files and download missing diffs."""
-    for pr_dir, repo_full_name, pr_number in _iter_pr_dirs():
+    for pr_dir, repo_full_name, pr_number in tqdm(
+        _iter_pr_dirs(), desc="Backfilling diffs", unit="PR"
+    ):
         diff_path = pr_dir / f"{pr_number}.diff"
         if diff_path.exists():
             continue
@@ -479,7 +527,9 @@ def backfill_diffs(pool: TokenPool, args):
 
 def backfill_reviews(pool: TokenPool, args):
     """Walk existing PR JSON files and download missing reviews."""
-    for pr_dir, repo_full_name, pr_number in _iter_pr_dirs():
+    for pr_dir, repo_full_name, pr_number in tqdm(
+        _iter_pr_dirs(), desc="Backfilling reviews", unit="PR"
+    ):
         reviews_dir = pr_dir / "reviews"
         if reviews_dir.exists():
             continue
@@ -496,7 +546,9 @@ def backfill_reviews(pool: TokenPool, args):
 
 def backfill_comments(pool: TokenPool, args):
     """Walk existing PR JSON files and download missing review comments."""
-    for pr_dir, repo_full_name, pr_number in _iter_pr_dirs():
+    for pr_dir, repo_full_name, pr_number in tqdm(
+        _iter_pr_dirs(), desc="Backfilling comments", unit="PR"
+    ):
         if (pr_dir / "comments.json").exists():
             continue
         logger.info("Backfilling comments for %s PR #%s", repo_full_name, pr_number)
@@ -533,7 +585,9 @@ def _iter_pr_dirs():
 
 def backfill_timeline(pool: TokenPool, args):
     """Walk existing PR JSON files and download missing timeline data."""
-    for pr_dir, repo_full_name, pr_number in _iter_pr_dirs():
+    for pr_dir, repo_full_name, pr_number in tqdm(
+        _iter_pr_dirs(), desc="Backfilling timelines", unit="PR"
+    ):
         if (pr_dir / "timeline.json").exists():
             continue
         logger.info("Backfilling timeline for %s PR #%s", repo_full_name, pr_number)
@@ -542,7 +596,9 @@ def backfill_timeline(pool: TokenPool, args):
 
 def backfill_commits(pool: TokenPool, args):
     """Walk existing PR JSON files and download missing commit data."""
-    for pr_dir, repo_full_name, pr_number in _iter_pr_dirs():
+    for pr_dir, repo_full_name, pr_number in tqdm(
+        _iter_pr_dirs(), desc="Backfilling commits", unit="PR"
+    ):
         commits_dir = pr_dir / "commits"
         if commits_dir.exists():
             continue
@@ -591,7 +647,9 @@ def _scrape_search_page(pool: TokenPool, args, query: str, seen: set) -> tuple[i
     total_count = results.totalCount
     oldest_created_at: datetime | None = None
 
-    for issue in results:
+    for issue in tqdm(
+        results, total=results.totalCount, desc="Search results", unit="issue"
+    ):
         if issue.pull_request is None:
             continue
 
@@ -806,7 +864,7 @@ def scrape_via_search(pool: TokenPool, args):
 # ---------------------------------------------------------------------------
 def scrape_repos(pool: TokenPool, repos: list[str], args):
     """Scrape PRs from a list of repositories."""
-    for repo_full_name in repos:
+    for repo_full_name in tqdm(repos, desc="Scraping repositories", unit="repo"):
         logger.info("Scraping repository: %s", repo_full_name)
         owner, _, repo_name = repo_full_name.partition("/")
         if not repo_name:
@@ -841,7 +899,13 @@ def scrape_repos(pool: TokenPool, repos: list[str], args):
             logger.warning("Could not list PRs for %s: %s", repo_full_name, exc)
             continue
 
-        for pr in pulls:
+        for pr in tqdm(
+            pulls,
+            total=getattr(pulls, "totalCount", None),
+            desc=f"PRs in {repo_full_name}",
+            unit="PR",
+            leave=False,
+        ):
             # Stop early if PR is too new (PRs are sorted desc by creation)
             if args.opened_before and pr.created_at.replace(tzinfo=timezone.utc) > args.opened_before:
                 continue
