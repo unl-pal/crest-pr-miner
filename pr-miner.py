@@ -37,7 +37,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from github import Auth, Github, RateLimitExceededException, GithubException
+from github.PullRequest import PullRequest
 from pathlib import Path
+from requests.exceptions import RequestException
 from tqdm import tqdm
 
 
@@ -300,6 +302,18 @@ class TokenPool:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _call_with_retry_and_client(pool: TokenPool, fn, *args, category: str = "core", **kwargs):
+    """Call fn and return (result, client), rotating tokens on rate limits."""
+    while True:
+        client = pool.get(category)
+        try:
+            result = fn(client, *args, **kwargs)
+            pool.update_rate_limit(client, category)
+            return result, client
+        except RateLimitExceededException:
+            pool.mark_rate_limited(client, category)
+
+
 def _call_with_retry(pool: TokenPool, fn, *args, category: str = "core", **kwargs):
     """Call fn(client, *args, **kwargs), rotating tokens on rate limits.
 
@@ -308,14 +322,70 @@ def _call_with_retry(pool: TokenPool, fn, *args, category: str = "core", **kwarg
     :meth:`TokenPool.update_rate_limit`, and :meth:`TokenPool.mark_rate_limited`
     so that each bucket is tracked independently.
     """
+    result, _ = _call_with_retry_and_client(pool, fn, *args, category=category, **kwargs)
+    return result
+
+
+def _iter_paginated_with_retry(pool: TokenPool, factory, *, key, category: str = "core", initial=None):
+    """Iterate a paginated collection, restarting with another token after failures.
+
+    ``factory`` must construct the collection using the client passed to it.
+    ``key`` must return a stable, hashable identity for each item so items already
+    yielded are skipped when pagination restarts.  ``initial`` may be an
+    ``(iterable, client)`` pair whose first page was already fetched.
+    """
+    seen = set()
+    transient_failures = 0
+    use_initial = initial is not None
+
     while True:
-        client = pool.get(category)
+        if use_initial:
+            iterable, client = initial
+            use_initial = False
+        else:
+            client = pool.get(category)
+            iterable = None
+
         try:
-            result = fn(client, *args, **kwargs)
+            if iterable is None:
+                iterable = factory(client)
+            for item in iterable:
+                item_key = key(item)
+                if item_key in seen:
+                    continue
+                seen.add(item_key)
+                transient_failures = 0
+                yield item
             pool.update_rate_limit(client, category)
-            return result
+            return
         except RateLimitExceededException:
+            transient_failures = 0
             pool.mark_rate_limited(client, category)
+        except RequestException as exc:
+            transient_failures += 1
+            if transient_failures >= 5:
+                raise
+            delay = min(60, 2 ** transient_failures)
+            logger.warning(
+                "Paginated request failed transiently (%s); retrying in %s seconds",
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+        except GithubException as exc:
+            status = getattr(exc, "status", None)
+            if status is None or status < 500 or status >= 600:
+                raise
+            transient_failures += 1
+            if transient_failures >= 5:
+                raise
+            delay = min(60, 2 ** transient_failures)
+            logger.warning(
+                "GitHub server error %s during pagination; retrying in %s seconds",
+                status,
+                delay,
+            )
+            time.sleep(delay)
 
 
 def _http_rate_limit_details(exc: urllib.error.HTTPError) -> tuple[bool, int | None]:
@@ -344,7 +414,32 @@ def _http_rate_limit_details(exc: urllib.error.HTTPError) -> tuple[bool, int | N
     return "rate limit" in body, retry_after
 
 
-def _participants(pr) -> list:
+class ParticipantDataUnavailable(Exception):
+    """Participant data could not be fetched reliably."""
+
+
+def _pr_for_client(client: Github, pr):
+    """Return a lightweight PR handle bound to *client* rather than the original client."""
+    repo_full_name = pr.base.repo.full_name
+    pull_url = f"/repos/{repo_full_name}/pulls/{pr.number}"
+    issue_url = f"/repos/{repo_full_name}/issues/{pr.number}"
+    return PullRequest(
+        client.requester,
+        {},
+        {"url": pull_url, "issue_url": issue_url},
+        completed=True,
+    )
+
+
+def _list_pr_collection(pool: TokenPool, pr, collection_name: str, key) -> list:
+    """Materialize a PR collection with retry-aware pagination."""
+    def _factory(client):
+        return getattr(_pr_for_client(client, pr), collection_name)()
+
+    return list(_iter_paginated_with_retry(pool, _factory, key=key, category="core"))
+
+
+def _participants(pool: TokenPool, pr) -> list:
     """Return unique non-None participants for a PR."""
     seen: set[str] = set()
     people = []
@@ -355,25 +450,25 @@ def _participants(pr) -> list:
             people.append(user)
 
     try:
-        for review in pr.get_reviews():
-            if review.user and review.user.login not in seen:
-                seen.add(review.user.login)
-                people.append(review.user)
-    except GithubException:
-        pass
+        reviews = _list_pr_collection(pool, pr, "get_reviews", key=lambda review: review.id)
+        comments = _list_pr_collection(pool, pr, "get_issue_comments", key=lambda comment: comment.id)
+    except (GithubException, RequestException) as exc:
+        raise ParticipantDataUnavailable(str(exc)) from exc
 
-    try:
-        for comment in pr.get_issue_comments():
-            if comment.user and comment.user.login not in seen:
-                seen.add(comment.user.login)
-                people.append(comment.user)
-    except GithubException:
-        pass
+    for review in reviews:
+        if review.user and review.user.login not in seen:
+            seen.add(review.user.login)
+            people.append(review.user)
+
+    for comment in comments:
+        if comment.user and comment.user.login not in seen:
+            seen.add(comment.user.login)
+            people.append(comment.user)
 
     return people
 
 
-def _pr_matches(pr, args) -> bool:
+def _pr_matches(pool: TokenPool, pr, args) -> bool:
     """Return True if pr passes all configured filters."""
     if not args.allow_dependabot:
         author = getattr(pr.user, "login", "") if pr.user else ""
@@ -386,7 +481,7 @@ def _pr_matches(pr, args) -> bool:
     #    return False
 
     # Participant filters
-    participants = _participants(pr)
+    participants = _participants(pool, pr)
     if len(participants) < args.min_participants:
         return False
     if not any(not (p.login.endswith("[bot]") or getattr(p, "type", "") == "Bot") for p in participants):
@@ -469,7 +564,7 @@ def download_pr(pool: TokenPool, repo_full_name: str, pr, pr_dir: Path, diffs):
 def download_reviews(pool: TokenPool, pr, reviews_dir: Path):
     """Download all reviews for a PR into reviews_dir."""
     reviews_dir.mkdir(parents=True, exist_ok=True)
-    reviews = _call_with_retry(pool, lambda client: list(pr.get_reviews()))
+    reviews = _list_pr_collection(pool, pr, "get_reviews", key=lambda review: review.id)
 
     for review in reviews:
         review_path = reviews_dir / f"{review.id}.json"
@@ -487,7 +582,7 @@ def download_review_comments(pool: TokenPool, pr, reviews_dir: Path):
         logger.info("Comments %s already exists, skipping", comments_path)
         return
     reviews_dir.mkdir(parents=True, exist_ok=True)
-    comments = _call_with_retry(pool, lambda client: list(pr.get_review_comments()))
+    comments = _list_pr_collection(pool, pr, "get_review_comments", key=lambda comment: comment.id)
 
     comments_path.write_text(
         json.dumps([c.raw_data for c in comments], indent=2, ensure_ascii=False),
@@ -503,7 +598,7 @@ def download_comments(pool: TokenPool, pr, pr_dir: Path):
         logger.info("Comments %s already exists, skipping", comments_path)
         return
     pr_dir.mkdir(parents=True, exist_ok=True)
-    comments = _call_with_retry(pool, lambda client: list(pr.get_issue_comments()))
+    comments = _list_pr_collection(pool, pr, "get_issue_comments", key=lambda comment: comment.id)
 
     comments_path.write_text(
         json.dumps([c.raw_data for c in comments], indent=2, ensure_ascii=False),
@@ -592,7 +687,7 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
     """Download commit metadata and diffs for a PR into a commits/ subdirectory."""
     commits_dir = pr_dir / "commits"
     commits_dir.mkdir(parents=True, exist_ok=True)
-    commits = _call_with_retry(pool, lambda client: list(pr.get_commits()))
+    commits = _list_pr_collection(pool, pr, "get_commits", key=lambda commit: commit.sha)
 
     for commit in commits:
         sha = commit.sha
@@ -766,16 +861,23 @@ def _scrape_search_page(pool: TokenPool, args, query: str, seen: set) -> tuple[i
         return results
 
     try:
-        results = _call_with_retry(pool, _search, query, category="search")
+        results, search_client = _call_with_retry_and_client(pool, _search, query, category="search")
     except GithubException as exc:
         logger.error("Search failed: %s", exc)
         return 0, None
 
     total_count = results.totalCount
     oldest_created_at: datetime | None = None
+    search_iter = _iter_paginated_with_retry(
+        pool,
+        lambda client: _search(client, query),
+        key=lambda issue: (issue.repository_url, issue.number),
+        category="search",
+        initial=(results, search_client),
+    )
 
     for issue in tqdm(
-        results, total=results.totalCount, desc="Search results", unit="issue"
+        search_iter, total=results.totalCount, desc="Search results", unit="issue"
     ):
         if issue.pull_request is None:
             continue
@@ -810,7 +912,15 @@ def _scrape_search_page(pool: TokenPool, args, query: str, seen: set) -> tuple[i
                 logger.warning("Could not fetch %s#%s: %s", repo_full_name, pr_number, exc)
                 continue
 
-            if not _pr_matches(pr, args):
+            try:
+                matches = _pr_matches(pool, pr, args)
+            except ParticipantDataUnavailable as exc:
+                logger.warning(
+                    "Could not reliably fetch participants for %s#%s; leaving it for a future run: %s",
+                    repo_full_name, pr_number, exc,
+                )
+                continue
+            if not matches:
                 logger.debug("PR %s#%s failed to pass filters, skipping", repo_full_name, pr_number)
                 skip_pr(pr, skip_pr_dir)
                 continue
@@ -1026,15 +1136,15 @@ def scrape_repos(pool: TokenPool, repos: list[str], args):
                 state="all", sort="created", direction="desc"
             )
 
-        try:
-            pulls = _call_with_retry(pool, _list_prs, repo_full_name)
-        except GithubException as exc:
-            logger.warning("Could not list PRs for %s: %s", repo_full_name, exc)
-            continue
+        pulls_iter = _iter_paginated_with_retry(
+            pool,
+            lambda client: _list_prs(client, repo_full_name),
+            key=lambda pr: (repo_full_name, pr.number),
+            category="core",
+        )
 
         for pr in tqdm(
-            pulls,
-            total=getattr(pulls, "totalCount", None),
+            pulls_iter,
             desc=f"PRs in {repo_full_name}",
             unit="PR",
             leave=False,
@@ -1062,7 +1172,15 @@ def scrape_repos(pool: TokenPool, repos: list[str], args):
             json_path = pr_dir / f"{pr.number}.json"
             skip_json_path = skip_pr_dir / f"{pr.number}.json"
             if not json_path.exists() and not skip_json_path.exists():
-                if not _pr_matches(pr, args):
+                try:
+                    matches = _pr_matches(pool, pr, args)
+                except ParticipantDataUnavailable as exc:
+                    logger.warning(
+                        "Could not reliably fetch participants for %s#%s; leaving it for a future run: %s",
+                        repo_full_name, pr.number, exc,
+                    )
+                    continue
+                if not matches:
                     logger.debug("PR %s#%s failed to pass filters, skipping", repo_full_name, pr.number)
                     skip_pr(pr, skip_pr_dir)
                     continue
