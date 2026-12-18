@@ -569,6 +569,20 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
     logger.info("Saved %s (%d events)", timeline_path, len(events))
 
 
+def _commit_diff_urls(pr, sha: str) -> list[str]:
+    """Return candidate commit-diff URLs, preferring the PR head repository."""
+    repo_names = []
+    seen = set()
+    head_repo = getattr(getattr(pr, "head", None), "repo", None)
+    base_repo = getattr(getattr(pr, "base", None), "repo", None)
+    for repo in (head_repo, base_repo):
+        full_name = getattr(repo, "full_name", None)
+        if full_name and full_name.casefold() not in seen:
+            seen.add(full_name.casefold())
+            repo_names.append(full_name)
+    return [f"https://github.com/{repo_name}/commit/{sha}.diff" for repo_name in repo_names]
+
+
 def download_commits(pool: TokenPool, pr, pr_dir: Path):
     """Download commit metadata and diffs for a PR into a commits/ subdirectory."""
     commits_dir = pr_dir / "commits"
@@ -590,18 +604,25 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
             logger.info("Commit %s already exists, skipping", json_path)
 
         if not diff_path.exists():
-            diff_url = f"https://github.com/{pr.base.repo.full_name}/commit/{sha}.diff"
-            try:
-                req = urllib.request.Request(diff_url)
-                client = pool.get()
-                token = pool.get_token(client)
-                if token:
-                    req.add_header("Authorization", f"token {token}")
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    diff_path.write_bytes(resp.read())
-                logger.info("Saved %s", diff_path)
-            except Exception as exc:
-                logger.warning("Could not download diff for commit %s: %s", sha, exc)
+            client = pool.get()
+            token = pool.get_token(client)
+            downloaded = False
+            last_error = None
+            for diff_url in _commit_diff_urls(pr, sha):
+                try:
+                    req = urllib.request.Request(diff_url)
+                    if token:
+                        req.add_header("Authorization", f"token {token}")
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        diff_path.write_bytes(resp.read())
+                    logger.info("Saved %s", diff_path)
+                    downloaded = True
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    logger.debug("Could not download commit diff from %s: %s", diff_url, exc)
+            if not downloaded:
+                logger.warning("Could not download diff for commit %s: %s", sha, last_error)
         else:
             logger.info("Commit diff %s already exists, skipping", diff_path)
 
