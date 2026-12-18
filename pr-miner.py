@@ -160,7 +160,7 @@ class TokenPool:
                 # A zero count becomes usable once its reset time has passed.
                 available = remaining > 0 or (ra is not None and ra <= now)
             if available:
-                logger.info("[pool] using token %s/%s with remaining %s, reset %s", token_index + 1, n, remaining, ra)
+                logger.info("[pool] using token %s/%s with last known remaining %s, reset %s", token_index + 1, n, remaining, ra)
                 self._current = (token_index + 1) % n
                 return entry["client"]
 
@@ -196,28 +196,76 @@ class TokenPool:
             print(e)
         return None
 
-    def _fetch_remaining(self, client: Github, category: str) -> datetime | None:
-        """Fetch the rate-limit remaining count for *category* from the API."""
-        try:
-            rl = client.get_rate_limit().resources
-            resource = getattr(rl, category, None)
-            if resource is not None:
-                return resource.remaining
-        except Exception as e:
-            print(e)
-        return None
+    def record_response_headers(self, client: Github, category: str, headers) -> bool:
+        """Update rate-limit state from a response's X-RateLimit headers."""
+        if headers is None:
+            return False
 
-    def update_rate_limit(self, client: Github, category: str = "core"):
-        """Refresh the rate-limit reset time for a client after a successful API call."""
+        remaining_raw = headers.get("x-ratelimit-remaining")
+        reset_raw = headers.get("x-ratelimit-reset")
+        if remaining_raw is None and reset_raw is None:
+            return False
+
+        try:
+            remaining = int(remaining_raw) if remaining_raw is not None else None
+        except (TypeError, ValueError):
+            remaining = None
+        try:
+            ts = (
+                datetime.fromtimestamp(int(reset_raw), tz=timezone.utc)
+                if reset_raw is not None
+                else None
+            )
+        except (TypeError, ValueError, OSError):
+            ts = None
+
         for token_index, entry in enumerate(self._pool):
             if entry["client"] is client:
-                ts = self._fetch_reset(client, category)
                 if ts is not None:
                     entry["reset_at"][category] = ts
-                remaining = self._fetch_remaining(client, category)
                 if remaining is not None:
                     entry["remaining"][category] = remaining
-                logger.debug("[pool] token %s category %s resets %s remaining %s", token_index, category, ts, remaining)
+                logger.debug(
+                    "[pool] token %s category %s response headers reset %s remaining %s",
+                    token_index + 1,
+                    category,
+                    ts,
+                    remaining,
+                )
+                return remaining is not None or ts is not None
+        return False
+
+    def update_rate_limit(self, client: Github, category: str = "core"):
+        """Refresh the rate-limit state for a client after an API call."""
+        try:
+            resource = getattr(client.get_rate_limit().resources, category, None)
+        except Exception as e:
+            print(e)
+            return
+        if resource is None:
+            return
+
+        ts = resource.reset
+        if ts is not None:
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            else:
+                ts = ts.astimezone(timezone.utc)
+        remaining = resource.remaining
+
+        for token_index, entry in enumerate(self._pool):
+            if entry["client"] is client:
+                if ts is not None:
+                    entry["reset_at"][category] = ts
+                if remaining is not None:
+                    entry["remaining"][category] = remaining
+                logger.debug(
+                    "[pool] token %s category %s resets %s remaining %s",
+                    token_index + 1,
+                    category,
+                    ts,
+                    remaining,
+                )
                 break
 
     def mark_rate_limited(
@@ -474,6 +522,7 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
+                    pool.record_response_headers(client, "core", resp.headers)
                 if not isinstance(data, list):
                     logger.warning(
                         "Timeline request for %s#%s (page %d) returned non-array JSON; not caching it",
@@ -482,6 +531,7 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
                     return
                 break
             except urllib.error.HTTPError as exc:
+                pool.record_response_headers(client, "core", exc.headers)
                 rate_limited, retry_after = _http_rate_limit_details(exc)
                 if rate_limited:
                     pool.mark_rate_limited(client, retry_after=retry_after)
