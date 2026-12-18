@@ -823,6 +823,7 @@ def _scrape_search_page(pool: TokenPool, args, query: str, seen: set) -> tuple[i
             reviews_dir = pr_dir / "reviews"
             if not reviews_dir.exists():
                 download_reviews(pool, pr, reviews_dir)
+            download_review_comments(pool, pr, reviews_dir)
 
         if args.comments:
             download_comments(pool, pr, pr_dir)
@@ -1068,6 +1069,7 @@ def scrape_repos(pool: TokenPool, repos: list[str], args):
                 reviews_dir = pr_dir / "reviews"
                 if not reviews_dir.exists():
                     download_reviews(pool, pr, reviews_dir)
+                download_review_comments(pool, pr, reviews_dir)
 
             if args.comments:
                 download_comments(pool, pr, pr_dir)
