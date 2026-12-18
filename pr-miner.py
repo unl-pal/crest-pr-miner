@@ -380,7 +380,7 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
     events: list = []
     page = 1
     while True:
-        paged_url = f"{url}?page={page}"
+        paged_url = f"{url}?per_page=100&page={page}"
         while True:
             client = pool.get()
             token = pool.get_token(client)
