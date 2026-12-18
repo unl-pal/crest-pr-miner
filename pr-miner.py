@@ -105,13 +105,14 @@ class TokenPool:
         n = len(self._pool)
 
         # Try each token starting from _current, wrapping around.
-        for i in range(n):
-            entry = self._pool[(self._current + i) % n]
+        for offset in range(n):
+            token_index = (self._current + offset) % n
+            entry = self._pool[token_index]
             ra = entry["reset_at"].get(category)
             remaining = entry["remaining"].get(category)
             if remaining > 0 or (remaining is None and (ra is None or ra <= now)):
-                logger.info("[pool] using token %s with remaining %s, reset %s", entry["token"], remaining, ra)
-                self._current = (self._current + i + 1) % n
+                logger.info("[pool] using token %s/%s with remaining %s, reset %s", token_index, n, remaining, ra)
+                self._current = (token_index + 1) % n
                 return entry["client"]
 
         # All tokens are rate-limited for this category; sleep until earliest reset.
@@ -159,7 +160,7 @@ class TokenPool:
 
     def update_rate_limit(self, client: Github, category: str = "core"):
         """Refresh the rate-limit reset time for a client after a successful API call."""
-        for entry in self._pool:
+        for token_index, entry in enumerate(self._pool):
             if entry["client"] is client:
                 ts = self._fetch_reset(client, category)
                 if ts is not None:
@@ -167,7 +168,7 @@ class TokenPool:
                 remaining = self._fetch_remaining(client, category)
                 if remaining is not None:
                     entry["remaining"][category] = remaining
-                logger.debug("[pool] token %s category %s resets %s remaining %s", entry["token"], category, ts, remaining)
+                logger.debug("[pool] token %s category %s resets %s remaining %s", token_index, category, ts, remaining)
                 break
 
     def mark_rate_limited(self, client: Github, category: str = "core"):
@@ -1041,7 +1042,11 @@ def main(argv=None):
 
     # Validate token format: must start with "ghp_" followed by 36 alphanumeric chars
     _token_re = re.compile(r'^ghp_[A-Za-z0-9]{36}$')
-    invalid = [t for t in tokens if not _token_re.match(t)]
+    invalid = [
+        str(index)
+        for index, token in enumerate(tokens)
+        if not _token_re.match(token)
+    ]
     if invalid:
         logger.error(
             "Invalid GitHub token(s) detected (expected ghp_ + 36 alphanumeric chars): %s",
