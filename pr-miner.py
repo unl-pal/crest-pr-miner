@@ -1013,8 +1013,20 @@ def scrape_repos(pool: TokenPool, repos: list[str], args):
             leave=False,
         ):
             # Stop early if PR is too new (PRs are sorted desc by creation)
-            if args.opened_before and pr.created_at.replace(tzinfo=timezone.utc) > args.opened_before:
+            created_at = pr.created_at
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            else:
+                created_at = created_at.astimezone(timezone.utc)
+            if args.opened_before and created_at > args.opened_before:
                 continue
+            if args.opened_after and created_at <= args.opened_after:
+                logger.debug(
+                    "PR %s#%s is older than --opened-after; stopping repository scan",
+                    repo_full_name,
+                    pr.number,
+                )
+                break
 
             pr_dir = DATA_ROOT / owner / repo_name / str(pr.number)
             skip_pr_dir = SKIPPED_DATA_ROOT / owner / repo_name / str(pr.number)
