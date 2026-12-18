@@ -681,18 +681,45 @@ def download_timeline(pool: TokenPool, repo_full_name: str, pr_number: int, pr_d
     logger.info("Saved %s (%d events)", timeline_path, len(events))
 
 
-def _commit_diff_urls(pr, sha: str) -> list[str]:
-    """Return candidate commit-diff URLs, preferring the PR head repository."""
+def _commit_diff_urls_from_data(pr_data: dict, sha: str) -> list[str]:
+    """Return candidate commit-diff URLs from cached PR JSON, head first."""
     repo_names = []
     seen = set()
-    head_repo = getattr(getattr(pr, "head", None), "repo", None)
-    base_repo = getattr(getattr(pr, "base", None), "repo", None)
-    for repo in (head_repo, base_repo):
-        full_name = getattr(repo, "full_name", None)
+    for side in ("head", "base"):
+        repo = (pr_data.get(side) or {}).get("repo") or {}
+        full_name = repo.get("full_name")
         if full_name and full_name.casefold() not in seen:
             seen.add(full_name.casefold())
             repo_names.append(full_name)
     return [f"https://github.com/{repo_name}/commit/{sha}.diff" for repo_name in repo_names]
+
+
+def _commit_diff_urls(pr, sha: str) -> list[str]:
+    """Return candidate commit-diff URLs, preferring the PR head repository."""
+    return _commit_diff_urls_from_data(pr.raw_data, sha)
+
+
+def _download_commit_diff(pool: TokenPool, diff_urls: list[str], diff_path: Path, sha: str):
+    """Download one commit diff from the first reachable candidate repository."""
+    client = pool.get()
+    token = pool.get_token(client)
+    downloaded = False
+    last_error = None
+    for diff_url in diff_urls:
+        try:
+            req = urllib.request.Request(diff_url)
+            if token:
+                req.add_header("Authorization", f"token {token}")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                _atomic_write_bytes(diff_path, resp.read())
+            logger.info("Saved %s", diff_path)
+            downloaded = True
+            break
+        except Exception as exc:
+            last_error = exc
+            logger.debug("Could not download commit diff from %s: %s", diff_url, exc)
+    if not downloaded:
+        logger.warning("Could not download diff for commit %s: %s", sha, last_error)
 
 
 def download_commits(pool: TokenPool, pr, pr_dir: Path):
@@ -716,25 +743,7 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
             logger.info("Commit %s already exists, skipping", json_path)
 
         if not diff_path.exists():
-            client = pool.get()
-            token = pool.get_token(client)
-            downloaded = False
-            last_error = None
-            for diff_url in _commit_diff_urls(pr, sha):
-                try:
-                    req = urllib.request.Request(diff_url)
-                    if token:
-                        req.add_header("Authorization", f"token {token}")
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        _atomic_write_bytes(diff_path, resp.read())
-                    logger.info("Saved %s", diff_path)
-                    downloaded = True
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    logger.debug("Could not download commit diff from %s: %s", diff_url, exc)
-            if not downloaded:
-                logger.warning("Could not download diff for commit %s: %s", sha, last_error)
+            _download_commit_diff(pool, _commit_diff_urls(pr, sha), diff_path, sha)
         else:
             logger.info("Commit diff %s already exists, skipping", diff_path)
 
@@ -835,7 +844,41 @@ def backfill_commits(pool: TokenPool, args):
     ):
         commits_dir = pr_dir / "commits"
         if commits_dir.exists():
-            continue
+            commit_json_paths = sorted(commits_dir.glob("*.json"))
+            if commit_json_paths:
+                json_path = pr_dir / f"{pr_number}.json"
+                try:
+                    pr_data = json.loads(json_path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError) as exc:
+                    logger.warning(
+                        "Could not read PR metadata %s for commit-diff backfill: %s",
+                        json_path,
+                        exc,
+                    )
+                    continue
+
+                for commit_json_path in commit_json_paths:
+                    sha = commit_json_path.stem
+                    diff_path = commits_dir / f"{sha}.diff"
+                    if diff_path.exists():
+                        continue
+                    diff_urls = _commit_diff_urls_from_data(pr_data, sha)
+                    if not diff_urls:
+                        diff_urls = [f"https://github.com/{repo_full_name}/commit/{sha}.diff"]
+                    logger.info(
+                        "Backfilling missing diff for commit %s in %s PR #%s",
+                        sha,
+                        repo_full_name,
+                        pr_number,
+                    )
+                    _download_commit_diff(pool, diff_urls, diff_path, sha)
+                continue
+
+            logger.info(
+                "Commits directory %s contains no commit metadata; performing full backfill",
+                commits_dir,
+            )
+
         logger.info("Backfilling commits for %s PR #%s", repo_full_name, pr_number)
         try:
             def _get_pr(client, rfn, pn):
