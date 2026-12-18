@@ -104,6 +104,14 @@ DEFAULT_OPENED_BEFORE = datetime(2026, 8, 12, tzinfo=timezone.utc)
 DEFAULT_OPENED_AFTER = datetime(1980, 1, 1, tzinfo=timezone.utc)
 DATA_ROOT = Path("data")
 SKIPPED_DATA_ROOT = Path("skipped")
+_TOKEN_RE = re.compile(
+    r"^(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82})$"
+)
+
+
+def _is_valid_github_token(token: str) -> bool:
+    """Return whether a token matches a current prefixed GitHub token format."""
+    return _TOKEN_RE.fullmatch(token) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +419,7 @@ def skip_pr(pr, pr_dir: Path):
 
 def download_diff(pool: TokenPool, diff_url, diff_path: Path):
     if diff_path.exists():
-        logger.info("Skipped existing diff %s", json_path)
+        logger.info("Skipped existing diff %s", diff_path)
         return
 
     while True:
@@ -809,19 +817,24 @@ def _get_time_window(pool: TokenPool, base_query: str) -> tuple[datetime | None,
     loop in :func:`scrape_via_search`.
     """
     def _search_one(client, q, order):
+        original_per_page = client.requester.per_page
         client.requester.per_page = 1
-        results = client.search_issues(query=q, sort="created", order=order)
-        page = results.get_page(0)
-        client.requester.per_page = 100
-        return page[0] if page else None
+        try:
+            results = client.search_issues(query=q, sort="created", order=order)
+            page = results.get_page(0)
+            return page[0] if page else None
+        finally:
+            client.requester.per_page = original_per_page
 
     latest_issue = None
     earliest_issue = None
     try:
         earliest_issue = _call_with_retry(pool, _search_one, base_query, "asc", category="search")
-        logger.debug("[time window] earliest: %s", earliest_issue.created_at)
+        if earliest_issue is not None:
+            logger.debug("[time window] earliest: %s", earliest_issue.created_at)
         latest_issue = _call_with_retry(pool, _search_one, base_query, "desc", category="search")
-        logger.debug("[time window] latest: %s", latest_issue.created_at)
+        if latest_issue is not None:
+            logger.debug("[time window] latest: %s", latest_issue.created_at)
     except GithubException as exc:
         logger.error("Could not determine time window: %s", exc)
 
@@ -1197,16 +1210,14 @@ def main(argv=None):
         )
         sys.exit(1)
 
-    # Validate token format: must start with "ghp_" followed by 36 alphanumeric chars
-    _token_re = re.compile(r'^ghp_[A-Za-z0-9]{36}$')
     invalid = [
         str(index)
         for index, token in enumerate(tokens)
-        if not _token_re.match(token)
+        if not _is_valid_github_token(token)
     ]
     if invalid:
         logger.error(
-            "Invalid GitHub token(s) detected (expected ghp_ + 36 alphanumeric chars): %s",
+            "Invalid GitHub token format(s) at indexes: %s",
             ", ".join(invalid),
         )
         sys.exit(1)
