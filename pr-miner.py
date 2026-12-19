@@ -1585,8 +1585,6 @@ def main(argv=None):
     if not args.repos:
         if args.diffs or args.reviews or args.comments or args.timeline or args.commits:
             # Backfill-only mode: walk existing data
-            if args.diffs:
-                backfill_diffs(pool, args)
             if args.reviews:
                 backfill_reviews(pool, args)
             if args.comments:
@@ -1595,6 +1593,8 @@ def main(argv=None):
                 backfill_timeline(pool, args)
             if args.commits:
                 backfill_commits(pool, args)
+            if args.diffs:
+                backfill_diffs(pool, args)
         else:
             # No repos and no backfill flags: use GitHub search API
             scrape_via_search(pool, args)
