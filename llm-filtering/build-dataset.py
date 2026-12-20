@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 
@@ -61,7 +62,7 @@ def build_dataset(responses_dir: Path, source_dir: Path, output_dir: Path) -> No
         if destination.is_symlink():
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.symlink_to(source_dir / pr, target_is_directory=True)
+        os.symlink(os.path.join(os.path.relpath(os.path.realpath(source_dir) / pr.parent, os.path.realpath(output_dir) / pr.parent), pr.name), destination)
         created += 1
     print(f"Selected {len(selected)} security PRs; created {created} symlinks in {output_dir}")
 
