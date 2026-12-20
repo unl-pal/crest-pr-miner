@@ -1,6 +1,6 @@
 {
     "title": "CREST: A Dataset of GitHub Pull Requests Security Discussions",
-    "description": "Dataset and scripts to reproduce the results of the paper. See the README.md for more details.",
+    "description": "Dataset and scripts to reproduce the results of the paper. See the README.md for more details.<br>Version 1.1.0 fixed an issue with timeline.json files being capped at 30 entries and backfilled some missing data.",
     "keywords": [
         "dataset",
         "security",
@@ -52,9 +52,9 @@
     ],
     "access_right": "open",
     "license": "apache-2.0",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "prereserve_doi": {
-        "doi": "10.5281/zenodo.23670655",
-        "recid": 23670655
+        "doi": "10.5281/zenodo.25445938",
+        "recid": 25445938
     }
 }
