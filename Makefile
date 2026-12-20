@@ -28,7 +28,7 @@ package-replication:
 	@$(RM) requirements.txt.save
 
 package-data:
-	-@echo "updating data.zip..." ; $(ZIP) data.zip $(ZIPOPTIONS) -D data -D cves -D cwes -D llm-filtering/data -D llm-filtering/responses -x "*.diff" $(ZIPIGNORES)
+	-@echo "updating data.zip..." ; $(ZIP) data.zip $(ZIPOPTIONS) -y -D data -D cves -D cwes -D llm-filtering/data -D llm-filtering/responses -x "*.diff" $(ZIPIGNORES)
 
 package-diffs:
 	-@echo "updating data-diffs.zip..." ; $(ZIP) data-diffs.zip $(ZIPOPTIONS) -D data -D cves -D cwes -D llm-filtering/data -D llm-filtering/responses -x "_manifest" -x "*.json" -x "*.log" -x "*.txt" $(ZIPIGNORES)
