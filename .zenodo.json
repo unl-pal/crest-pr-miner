@@ -1,6 +1,6 @@
 {
     "title": "CREST: A Dataset of GitHub Pull Requests Security Discussions",
-    "description": "Dataset and scripts to reproduce the results of the paper. See the README.md for more details.<br>Version 1.1.0 fixed an issue with timeline.json files being capped at 30 entries and backfilled some missing data.",
+    "description": "<p>Dataset and scripts to reproduce the results of the paper. See the README.md for more details.</p><p>Version 1.1.0 fixed an issue with timeline.json files being capped at 30 entries and backfilled some missing data.</p>",
     "keywords": [
         "dataset",
         "security",
