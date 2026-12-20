@@ -16,9 +16,9 @@ ZIPIGNORES:=-x \*.DS_Store\* -x \*.gitkeep\*
 ####################
 # packaging targets
 #
-.PHONY: zip package package-replication package-data zenodo
+.PHONY: zip package package-replication package-data package-diffs zenodo
 zip: package
-package: package-replication package-data
+package: package-replication package-data package-diffs
 
 package-replication:
 	@$(CP) requirements.txt requirements.txt.save
@@ -28,7 +28,10 @@ package-replication:
 	@$(RM) requirements.txt.save
 
 package-data:
-	-@$(ZIP) data.zip $(ZIPOPTIONS) data cves cwes llm-filtering/data llm-filtering/responses $(ZIPIGNORES)
+	-@echo "updating data.zip..." ; $(ZIP) data.zip $(ZIPOPTIONS) -D data -D cves -D cwes -D llm-filtering/data -D llm-filtering/responses -x "*.diff" $(ZIPIGNORES)
+
+package-diffs:
+	-@echo "updating data-diffs.zip..." ; $(ZIP) data-diffs.zip $(ZIPOPTIONS) -D data -D cves -D cwes -D llm-filtering/data -D llm-filtering/responses -x "_manifest" -x "*.json" -x "*.log" -x "*.txt" $(ZIPIGNORES)
 
 zenodo:
 	$(PYTHON) bin/zenodo.py
