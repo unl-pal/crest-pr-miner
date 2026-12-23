@@ -551,7 +551,7 @@ def _atomic_write_text(path: Path, data: str):
 MANIFEST_FILENAME = "_manifest"
 
 
-def _write_manifest(directory: Path, kind: str, key: str, values: list):
+def _write_manifest(directory: Path, kind: str, key: str, values: list, error: dict | None = None):
     """Write a collection manifest without giving it a .json artifact suffix."""
     payload = {
         "version": 1,
@@ -559,9 +559,22 @@ def _write_manifest(directory: Path, kind: str, key: str, values: list):
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         key: list(values),
     }
+    if error is not None:
+        payload["error"] = error
     _atomic_write_text(
         directory / MANIFEST_FILENAME,
         json.dumps(payload, indent=2, ensure_ascii=False),
+    )
+
+
+def _write_not_found_manifest(directory: Path, kind: str, key: str):
+    """Write an empty manifest recording that GitHub returned 404 for a collection."""
+    _write_manifest(
+        directory,
+        kind,
+        key,
+        [],
+        error={"type": "not_found", "status": 404},
     )
 
 
@@ -592,12 +605,20 @@ def _write_reviews_manifest(reviews_dir: Path, review_ids: list[int]):
     _write_manifest(reviews_dir, "reviews", "review_ids", review_ids)
 
 
+def _write_reviews_not_found_manifest(reviews_dir: Path):
+    _write_not_found_manifest(reviews_dir, "reviews", "review_ids")
+
+
 def _read_reviews_manifest(reviews_dir: Path):
     return _read_manifest(reviews_dir, "reviews", "review_ids", int)
 
 
 def _write_commits_manifest(commits_dir: Path, commit_shas: list[str]):
     _write_manifest(commits_dir, "commits", "commit_shas", commit_shas)
+
+
+def _write_commits_not_found_manifest(commits_dir: Path):
+    _write_not_found_manifest(commits_dir, "commits", "commit_shas")
 
 
 def _read_commits_manifest(commits_dir: Path):
@@ -610,6 +631,23 @@ def _review_files_complete(reviews_dir: Path) -> bool:
     if review_ids is None:
         return False
     return all((reviews_dir / f"{review_id}.json").exists() for review_id in review_ids)
+
+
+def _manifest_records_not_found(directory: Path, kind: str) -> bool:
+    """Return whether a manifest explicitly records a 404 for its collection."""
+    try:
+        payload = json.loads((directory / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return (
+        isinstance(payload, dict)
+        and payload.get("version") == 1
+        and payload.get("kind") == kind
+        and isinstance(error, dict)
+        and error.get("type") == "not_found"
+        and error.get("status") == 404
+    )
 
 
 def skip_pr(pr, pr_dir: Path):
@@ -665,7 +703,14 @@ def download_pr(pool: TokenPool, repo_full_name: str, pr, pr_dir: Path, diffs):
 def download_reviews(pool: TokenPool, pr, reviews_dir: Path):
     """Download all reviews for a PR into reviews_dir."""
     reviews_dir.mkdir(parents=True, exist_ok=True)
-    reviews = _list_pr_collection(pool, pr, "get_reviews", key=lambda review: review.id)
+    try:
+        reviews = _list_pr_collection(pool, pr, "get_reviews", key=lambda review: review.id)
+    except GithubException as exc:
+        if getattr(exc, "status", None) != 404:
+            raise
+        logger.warning("Reviews request for %s returned 404; writing an empty manifest", reviews_dir)
+        _write_reviews_not_found_manifest(reviews_dir)
+        return
 
     for review in reviews:
         review_path = reviews_dir / f"{review.id}.json"
@@ -683,6 +728,9 @@ def download_review_comments(pool: TokenPool, pr, reviews_dir: Path):
     comments_path = reviews_dir / "comments.json"
     if comments_path.exists():
         logger.info("Comments %s already exists, skipping", comments_path)
+        return
+    if _manifest_records_not_found(reviews_dir, "reviews"):
+        logger.info("Skipping review comments for %s because the reviews manifest records a 404", reviews_dir)
         return
     reviews_dir.mkdir(parents=True, exist_ok=True)
     comments = _list_pr_collection(pool, pr, "get_review_comments", key=lambda comment: comment.id)
@@ -815,7 +863,14 @@ def download_commits(pool: TokenPool, pr, pr_dir: Path):
     """Download commit metadata and diffs for a PR into a commits/ subdirectory."""
     commits_dir = pr_dir / "commits"
     commits_dir.mkdir(parents=True, exist_ok=True)
-    commits = _list_pr_collection(pool, pr, "get_commits", key=lambda commit: commit.sha)
+    try:
+        commits = _list_pr_collection(pool, pr, "get_commits", key=lambda commit: commit.sha)
+    except GithubException as exc:
+        if getattr(exc, "status", None) != 404:
+            raise
+        logger.warning("Commits request for %s returned 404; writing an empty manifest", commits_dir)
+        _write_commits_not_found_manifest(commits_dir)
+        return
 
     for commit in commits:
         sha = commit.sha
